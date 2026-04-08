@@ -16,46 +16,7 @@ import tensorly as tl
 tl.set_backend('pytorch')
 
 
-class frequency_selection(nn.Module):
-    def __init__(self, dim, dw=1, norm='backward', act_method=nn.GELU, window_size=None, bias=False):
-        super().__init__()
-        self.act_fft = act_method()
-        self.window_size = window_size
-        hid_dim = dim * dw
 
-        self.complex_weight1_real = nn.Parameter(torch.Tensor(dim, hid_dim))
-        self.complex_weight1_imag = nn.Parameter(torch.Tensor(dim, hid_dim))
-        self.complex_weight2_real = nn.Parameter(torch.Tensor(hid_dim, dim))
-        self.complex_weight2_imag = nn.Parameter(torch.Tensor(hid_dim, dim))
-
-        init.kaiming_uniform_(self.complex_weight1_real, a=math.sqrt(16))
-        init.kaiming_uniform_(self.complex_weight1_imag, a=math.sqrt(16))
-        init.kaiming_uniform_(self.complex_weight2_real, a=math.sqrt(16))
-        init.kaiming_uniform_(self.complex_weight2_imag, a=math.sqrt(16))
-
-        self.bias = bias
-        self.norm = norm
-
-    def forward(self, x):
-        _, _, H, W = x.shape
-
-        y = torch.fft.rfft2(x, norm=self.norm)
-        weight1 = torch.complex(self.complex_weight1_real, self.complex_weight1_imag)
-        weight2 = torch.complex(self.complex_weight2_real, self.complex_weight2_imag)
-
-        y = rearrange(y, 'b c h w -> b h w c')   # (B,H,W',C)
-        y = y @ weight1                         # (B,H,W',hid_dim)
-
-        y = torch.cat([y.real, y.imag], dim=1)  # (B,2H,W',hid_dim) 注意：这行维度逻辑其实有点怪，见下方说明
-        y = self.act_fft(y)
-        y_real, y_imag = torch.chunk(y, 2, dim=1)
-
-        y = torch.complex(y_real, y_imag)
-        y = y @ weight2                         # (B,H,W',C)
-        y = rearrange(y, 'b h w c -> b c h w')   # (B,C,H,W')
-        y = torch.fft.irfft2(y, s=(H, W), norm=self.norm)
-
-        return y
 
 
 

@@ -15,6 +15,186 @@ from torch.nn import init as init
 import tensorly as tl
 tl.set_backend('pytorch')
 
+NEG_INF = -1000000
+def _safe_logit(p: float, eps: float = 1e-6) -> float:
+    p = min(max(float(p), eps), 1.0 - eps)
+    return math.log(p / (1.0 - p))
+
+
+def _softplus_inverse(y: float) -> float:
+    y = float(y)
+    if y <= 0:
+        raise ValueError("softplus inverse expects y > 0")
+    return math.log(math.expm1(y))
+
+
+class ImprovedRFA(nn.Module):
+    def __init__(
+        self,
+        channels: int,
+        act_layer=nn.GELU,
+        eta_max: float = 0.50,
+        eta_init: float = 0.05,
+        gamma_init: float = 1.0,
+        eps: float = 1e-6,
+    ):
+        super().__init__()
+        self.channels = int(channels)
+        self.act = act_layer()
+        self.eta_max = float(eta_max)
+        self.eps = float(eps)
+
+        if not (0.0 < eta_init < eta_max):
+            raise ValueError("eta_init must satisfy 0 < eta_init < eta_max")
+        eta_raw_init = _safe_logit(eta_init / eta_max, eps=eps)
+        self.eta_raw = nn.Parameter(torch.full((1, 1, 1, self.channels), eta_raw_init, dtype=torch.float32))
+
+        gamma_init = max(float(gamma_init), 1.0 + eps)
+        gamma_raw_init = _softplus_inverse(gamma_init - 1.0)
+        self.gamma_raw = nn.Parameter(torch.tensor(gamma_raw_init, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor, rho_cat: torch.Tensor) -> torch.Tensor:
+        rho_cat = rho_cat.to(device=x.device, dtype=x.dtype).clamp_(0.0, 1.0)
+        eta = self.eta_max * torch.sigmoid(self.eta_raw).to(device=x.device, dtype=x.dtype)
+        gamma = (1.0 + F.softplus(self.gamma_raw)).to(device=x.device, dtype=x.dtype)
+        gain = 1.0 + eta * torch.pow(rho_cat, gamma)
+        return self.act(x) * gain
+
+
+class frequency_selection(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        dw: int = 1,
+        norm: str = 'backward',
+        act_method=nn.GELU,
+        window_size=None,
+        bias: bool = False,
+        eta_max: float = 0.50,
+        eta_init: float = 0.05,
+        gamma_init: float = 1.0,
+        interaction_init: float = 0.0,
+        eps: float = 1e-6,
+    ):
+        super(frequency_selection, self).__init__()
+        self.act_fft = act_method()
+        self.window_size = window_size
+        self.norm = norm
+        self.bias = bias
+        self.dim = int(dim)
+        self.dw = int(dw)
+        self.eps = float(eps)
+
+        hid_dim = self.dim * self.dw
+        self.hid_dim = int(hid_dim)
+
+        self.complex_weight1_real = nn.Parameter(torch.Tensor(self.dim, self.hid_dim))
+        self.complex_weight1_imag = nn.Parameter(torch.Tensor(self.dim, self.hid_dim))
+        self.complex_weight2_real = nn.Parameter(torch.Tensor(self.hid_dim, self.dim))
+        self.complex_weight2_imag = nn.Parameter(torch.Tensor(self.hid_dim, self.dim))
+
+        init.kaiming_uniform_(self.complex_weight1_real, a=math.sqrt(16))
+        init.kaiming_uniform_(self.complex_weight1_imag, a=math.sqrt(16))
+        init.kaiming_uniform_(self.complex_weight2_real, a=math.sqrt(16))
+        init.kaiming_uniform_(self.complex_weight2_imag, a=math.sqrt(16))
+
+        if bias:
+            self.b1_real = nn.Parameter(torch.zeros((1, 1, 1, self.hid_dim)), requires_grad=True)
+            self.b1_imag = nn.Parameter(torch.zeros((1, 1, 1, self.hid_dim)), requires_grad=True)
+            self.b2_real = nn.Parameter(torch.zeros((1, 1, 1, self.dim)), requires_grad=True)
+            self.b2_imag = nn.Parameter(torch.zeros((1, 1, 1, self.dim)), requires_grad=True)
+
+        self.rfa = ImprovedRFA(
+            channels=self.dim,
+            act_layer=act_method,
+            eta_max=eta_max,
+            eta_init=eta_init,
+            gamma_init=gamma_init,
+            eps=eps,
+        )
+
+        self.beta = nn.Parameter(torch.full((1, self.dim, 1, 1), float(interaction_init), dtype=torch.float32))
+
+        self.channel_weight_real_delta = nn.Parameter(torch.zeros((1, 1, 1, self.dim), dtype=torch.float32))
+        self.channel_weight_imag = nn.Parameter(torch.zeros((1, 1, 1, self.dim), dtype=torch.float32))
+
+        self.fuse = nn.Conv2d(3 * self.dim, self.dim, kernel_size=1)
+
+    def _rho_cat(self, H: int, W: int, device, dtype) -> torch.Tensor:
+        """Return radial frequency grid in original cat style: (1, 2H, W_f, 1)."""
+        fy = torch.fft.fftfreq(H, d=1.0, device=device)
+        fx = torch.fft.rfftfreq(W, d=1.0, device=device)
+        try:
+            yy, xx = torch.meshgrid(fy, fx, indexing='ij')
+        except TypeError:
+            yy, xx = torch.meshgrid(fy, fx)
+        rho = torch.sqrt(yy.square() + xx.square())
+        rho = rho / rho.max().clamp_min(self.eps)
+        rho = rho.unsqueeze(0).unsqueeze(-1).to(dtype=dtype)
+        return torch.cat([rho, rho], dim=1)
+
+    def _complex_activation(self, y: torch.Tensor, act: nn.Module, H: int) -> torch.Tensor:
+        """Original-style real/imag activation: complex (B,H,W_f,C) -> complex."""
+        y_cat = torch.cat([y.real, y.imag], dim=1)
+        y_cat = act(y_cat)
+        y_real, y_imag = torch.chunk(y_cat, 2, dim=1)
+        return torch.complex(y_real, y_imag)
+
+    def _apply_channel_complex_weight(self, z: torch.Tensor) -> torch.Tensor:
+        """Apply identity-initialized channel-wise complex scaling to z."""
+        real = (1.0 + self.channel_weight_real_delta).to(device=z.device, dtype=z.real.dtype)
+        imag = self.channel_weight_imag.to(device=z.device, dtype=z.real.dtype)
+        q = torch.complex(real, imag)
+        return z * q
+
+    def _complex_rfa(self, z: torch.Tensor, H: int, W: int) -> torch.Tensor:
+        """Original-style improved RFA on real/imag concatenation along the height dimension."""
+        z_cat = torch.cat([z.real, z.imag], dim=1)
+        rho_cat = self._rho_cat(H, W, device=z.device, dtype=z_cat.dtype)
+        z_cat = self.rfa(z_cat, rho_cat)
+        z_real, z_imag = torch.chunk(z_cat, 2, dim=1)
+        return torch.complex(z_real, z_imag)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 4:
+            raise ValueError(f"Expected input shape (B,C,H,W), got {tuple(x.shape)}")
+
+        B, C, H, W = x.shape
+        if C != self.dim:
+            raise ValueError(f"Expected {self.dim} channels, got {C}")
+
+        input_dtype = x.dtype
+        x_fft = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+
+        y = torch.fft.rfft2(x_fft, norm=self.norm)
+        weight1 = torch.complex(self.complex_weight1_real, self.complex_weight1_imag)
+        weight2 = torch.complex(self.complex_weight2_real, self.complex_weight2_imag)
+
+        y = rearrange(y, 'b c h w -> b h w c')
+        y = y @ weight1
+        if self.bias:
+            y = y + torch.complex(self.b1_real, self.b1_imag)
+        y = self._complex_activation(y, self.act_fft, H)
+        y = y @ weight2
+        if self.bias:
+            y = y + torch.complex(self.b2_real, self.b2_imag)
+        y = rearrange(y, 'b h w c -> b c h w')
+        y = torch.fft.irfft2(y, s=(H, W), norm=self.norm)
+
+        z = torch.fft.rfft2(x_fft, norm=self.norm)
+        z = rearrange(z, 'b c h w -> b h w c')
+        z = self._apply_channel_complex_weight(z)
+        z = self._complex_rfa(z, H, W)
+        z = rearrange(z, 'b h w c -> b c h w')
+        z = torch.fft.irfft2(z, s=(H, W), norm=self.norm)
+
+        beta = self.beta.to(device=x.device, dtype=y.dtype)
+        inter = beta * (y * z)
+
+        out = torch.cat([y, z, inter], dim=1)
+        out = self.fuse(out)
+        return out.to(dtype=input_dtype)
+
 
 
 

@@ -596,10 +596,9 @@ class TCFM(nn.Module):
 class BTDR(nn.Module):
     def __init__(self, c_in, w_in, h_in):
         super(BTDR, self).__init__()
-        self.TCFM_num = 3
+        self.TCFM_num = 2
         self.TCFM1 = TCFM(c_in, w_in, h_in)
         self.TCFM2 = TCFM(c_in, w_in, h_in)
-        self.TCFM3 = TCFM(c_in, w_in, h_in)
         self.conv = nn.Sequential(
             nn.Conv2d(c_in * self.TCFM_num, c_in, (3, 3), padding=1),
         )
@@ -607,8 +606,7 @@ class BTDR(nn.Module):
     def forward(self, x):
         o1 = self.TCFM1(x)
         o2 = self.TCFM2(x - o1)
-        o3 = self.TCFM3(x - o1)
-        o_all = torch.cat((o1, o2, o3), dim=1)
+        o_all = torch.cat((o1, o2), dim=1)
         out = self.conv(o_all)
         return out
 

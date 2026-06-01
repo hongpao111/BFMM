@@ -8,7 +8,7 @@ def args_parser():
     parser.add_argument("--sf", default=8, type=int, help='Scaling factor')
     parser.add_argument("--batch_size", default=16, type=int, help='Batch size')  
     parser.add_argument("--num_workers", default=4, type=int, help='Number of threads')  
-    parser.add_argument('--epochs', type=int, default=300, help='End epoch for training')  
+    parser.add_argument('--epochs', type=int, default=200, help='End epoch for training')  
     parser.add_argument("--trainset_num", default=20000, type=int, help='The number of training samples of each epoch')  
     parser.add_argument("--test_model_name", default="model_0205", help='Test Model Epoch')
 
